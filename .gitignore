@@ -22,7 +22,7 @@ DIV2K_test_LR_bicubic/
 dataset/
 input/
 output/
-factsheet/
+factsheet
 logs/
 
 # ---- Training outputs ----
