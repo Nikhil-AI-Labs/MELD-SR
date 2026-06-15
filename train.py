@@ -944,6 +944,12 @@ def train(config: Dict, resume_path: Optional[str] = None, args = None):
     start_epoch = 0
     best_psnr = 0.0
     
+    # Sync best_psnr with checkpoint manager's historical best (even without --resume)
+    historical_best = checkpoint_manager.get_best_metric()
+    if historical_best is not None:
+        best_psnr = historical_best
+        print(f"  ✓ Historical best PSNR: {best_psnr:.4f} dB")
+    
     if resume_path is not None:
         print(f"\nResuming from: {resume_path}")
         checkpoint = checkpoint_manager.load_checkpoint(
@@ -1137,7 +1143,10 @@ def train(config: Dict, resume_path: Optional[str] = None, args = None):
                 best_psnr = current_psnr
                 print(f"  ** NEW BEST PSNR: {best_psnr:.2f} dB! **")
 
-        # 4. Save checkpoint: Save if it's a scheduled save OR if it's a new best!
+        # 4. Save checkpoint:
+        #    - Periodic full checkpoint at save_every intervals
+        #    - Best checkpoint when validation PSNR improves
+        #    - Always save latest.pth after every epoch for resume safety
         if checkpoint_manager.should_save(epoch) or is_best or epoch == total_epochs - 1:
             checkpoint_manager.save_checkpoint(
                 epoch=epoch,
@@ -1146,6 +1155,17 @@ def train(config: Dict, resume_path: Optional[str] = None, args = None):
                 scheduler=scheduler,
                 metrics=val_metrics,
                 is_best=is_best,
+                extra_state={'stage': stage_num},
+                ema=ema
+            )
+        else:
+            # Always save latest.pth for resume safety (lightweight overwrite)
+            checkpoint_manager.save_latest(
+                epoch=epoch,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                metrics=val_metrics,
                 extra_state={'stage': stage_num},
                 ema=ema
             )

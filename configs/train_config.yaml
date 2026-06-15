@@ -8,7 +8,7 @@
 # ============================================================================
 
 experiment_name: "championship_sr_phase5_single_gpu"
-description: "Complete Phase 1-4 architecture - Single P5000 - 200 epochs"
+description: "Complete Phase 1-4 architecture - Single P5000 - 150 epochs"
 
 # ============================================================================
 # MODEL CONFIGURATION
@@ -87,7 +87,7 @@ tsdsr:
 # TRAINING CONFIGURATION (SINGLE GPU)
 # ============================================================================
 training:
-  total_epochs: 200
+  total_epochs: 150
   
   # Single GPU settings (P5000 16GB)
   batch_size: 14
@@ -131,7 +131,7 @@ loss:
   # Stage-based loss weights (championship strategy)
   stages:
     # Stage 1: Pure L1 reconstruction (0-80 epochs)
-    - epochs: [0, 80]
+    - epochs: [0, 50]
       stage_name: "foundation_psnr"
       description: "Build strong pixel-level reconstruction"
       weights:
@@ -143,7 +143,7 @@ loss:
         vgg: 0.0
     
     # Stage 2: Add frequency losses (80-150 epochs)
-    - epochs: [80, 150]
+    - epochs: [50, 100]
       stage_name: "frequency_refinement"
       description: "Enhance frequency detail with SWT + FFT"
       weights:
@@ -155,7 +155,7 @@ loss:
         vgg: 0.0
     
     # Stage 3: Detail enhancement (150-200 epochs)
-    - epochs: [150, 200]
+    - epochs: [100, 150]
       stage_name: "detail_enhancement"
       description: "Final edge and texture refinement"
       weights:
@@ -236,14 +236,14 @@ dataset:
     use_random_crop_scale: true
     crop_scale_range: [0.9, 1.1]
   
-  repeat_factor: 6
+  repeat_factor: 1
 
 # ============================================================================
 # VALIDATION CONFIGURATION
 # ============================================================================
 validation:
   validate_every: 5
-  validate_start: 10
+  validate_start: 0
   metrics:
     - "psnr"
     - "ssim"
@@ -265,7 +265,7 @@ checkpoint:
   save_lightweight: true
   keep_best_k: 5
   keep_last_n: 10
-  keep_milestone: [50, 100, 150, 200]
+  keep_milestone: [50, 100, 150]
   metric: "psnr"
   mode: "max"
   resume: null

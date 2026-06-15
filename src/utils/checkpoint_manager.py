@@ -304,6 +304,44 @@ class CheckpointManager:
                 self.best_checkpoints.sort(key=lambda x: x[0])
             self.best_checkpoints = self.best_checkpoints[:self.keep_best_k]
     
+    def save_latest(
+        self,
+        epoch: int,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: Optional[Any] = None,
+        metrics: Optional[Dict[str, float]] = None,
+        extra_state: Optional[Dict] = None,
+        ema = None
+    ):
+        """
+        Save only latest.pth for resume safety (no history/best tracking).
+        
+        This is called every epoch to ensure training can always be resumed
+        from the most recent state without creating many checkpoint files.
+        """
+        checkpoint = {
+            'epoch': epoch,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'metrics': metrics or {},
+            'timestamp': datetime.now().isoformat(),
+        }
+        
+        if scheduler is not None:
+            checkpoint['scheduler_state_dict'] = scheduler.state_dict()
+        
+        if ema is not None and hasattr(ema, 'state_dict'):
+            checkpoint['ema_state_dict'] = ema.state_dict()
+        
+        if extra_state is not None:
+            checkpoint.update(extra_state)
+        
+        latest_path = self.checkpoint_dir / 'latest.pth'
+        temp_path = latest_path.with_suffix('.tmp')
+        torch.save(checkpoint, temp_path)
+        temp_path.rename(latest_path)
+    
     def should_save(self, epoch: int) -> bool:
         """Check if should save checkpoint at this epoch."""
         return epoch % self.save_every == 0 or epoch == 1

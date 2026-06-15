@@ -22,14 +22,19 @@ DIV2K_test_LR_bicubic/
 dataset/
 input/
 output/
+factsheet/
+logs/
 
 # ---- Training outputs ----
-logs/
+model_zoo/
 outputs/
 results/
 NTIRE2026-ImageSRx4/
 *.log
-
+*.pdf
+model_zoo/
+models/
+paper/
 # ---- Environment ----
 .env
 .venv/

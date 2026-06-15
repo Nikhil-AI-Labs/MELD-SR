@@ -1,29 +1,68 @@
+"""
+Championship SR — Google Colab Inference + Metrics Script
+===========================================================
+Run 4× super-resolution on DIV2K validation images using the
+CompleteEnhancedFusionSR model (Phase 5 checkpoint), compute ALL
+super-resolution quality metrics, and save everything to Google Drive.
+
+Metrics computed:
+  - PSNR (Y-channel, border=4)    [Full-Reference]
+  - SSIM (Y-channel, border=4)    [Full-Reference]
+  - LPIPS                         [Full-Reference, perceptual]
+  - DISTS                         [Full-Reference, perceptual]
+  - NIQE                          [No-Reference]
+  - MUSIQ                         [No-Reference]
+  - MANIQA                        [No-Reference]
+  - CLIP-IQA                      [No-Reference]
+  - NTIRE Total Score             [Weighted combination]
+
+Usage on Colab:
+    1. Mount Google Drive
+    2. Clone the repo (or it's done automatically)
+    3. Run all cells — images + metrics saved to Drive
+
+Author: NTIRE SR Team
+"""
+
+# ============================================================================
+# Cell 0: Mount Drive & Clone Repo
+# ============================================================================
 from google.colab import drive
 drive.mount('/content/drive')
 
-!git clone https://github.com/Nikhil-AI-Labs/image-super-resolution-2.git
-
+# Clone the project repo (skip if already exists)
 import os
+if not os.path.exists("/content/image-super-resolution-2"):
+    !git clone https://github.com/Nikhil-AI-Labs/image-super-resolution-2.git
+
+# ============================================================================
+# Cell 1: Install Metric Dependencies
+# ============================================================================
+!pip install -q pyiqa scikit-image opencv-python-headless einops
+
+# ============================================================================
+# Cell 2: Imports
+# ============================================================================
 import sys
 import time
 import glob
-import yaml
+import csv
+import json
 import torch
 import numpy as np
+import cv2
 from PIL import Image
 from tqdm import tqdm
 from pathlib import Path
 
 # ============================================================================
-# Cell 2: Configuration
+# Cell 3: Configuration
 # ============================================================================
 
 # ==================== EDIT THESE PATHS ====================
 # Path to the project root (contains src/, configs/, etc.)
-# For local: use your local project path
-# For Colab: use "/content/project" (after cloning the repo)
 PROJECT_ROOT = "/content/image-super-resolution-2"  # <-- COLAB DEFAULT
-# PROJECT_ROOT = r"d:\image super resolution"  # <-- LOCAL WINDOWS
+# PROJECT_ROOT = r"d:\image super resolution"       # <-- LOCAL WINDOWS
 
 # Path to the trained checkpoint (included in the GitHub repo)
 CHECKPOINT_PATH = os.path.join(
@@ -33,25 +72,31 @@ CHECKPOINT_PATH = os.path.join(
     "best_epoch0050_psnr30.05.pth"
 )
 
-# Path to the test LR images directory
-TEST_LR_DIR = os.path.join("/content/drive/MyDrive/super-resolution", "DIV2K_valid_LR_bicubic", "X4")
+# Path to the test/validation LR images directory
+TEST_LR_DIR = os.path.join(
+    "/content/drive/MyDrive/super-resolution",
+    "DIV2K_valid_LR_bicubic", "X4"
+)
 
-# Output directory for super-resolved images — SAVED DIRECTLY TO GOOGLE DRIVE
-# so images persist across Colab disconnects. The resume logic in run_inference
-# will skip any images that already exist here, picking up where it left off.
+# Path to the HR ground-truth images directory (for metrics)
+TEST_HR_DIR = os.path.join(
+    "/content/drive/MyDrive/super-resolution",
+    "DIV2K_valid_HR"
+)
+
+# Output directory for super-resolved images — SAVED TO DRIVE
 OUTPUT_DIR = "/content/drive/MyDrive/super-resolution/results/colab_inference"
+
+# Metrics output directory — CSVs and summary saved here
+METRICS_DIR = "/content/drive/MyDrive/super-resolution/results/metrics"
 
 # Submission directory (also on Google Drive for safety)
 SUBMISSION_DIR = "/content/drive/MyDrive/super-resolution/submission"
 
 # Path to pretrained expert weights (HAT, DAT, NAFNet)
-# These are too large for GitHub (~80MB each), so load from Google Drive.
-# Upload the pretrained/ folder to your Drive and set this path:
-PRETRAINED_DIR = "/content/drive/MyDrive/super-resolution/pretrained"  # <-- COLAB DEFAULT
-# PRETRAINED_DIR = os.path.join(PROJECT_ROOT, "pretrained")  # <-- LOCAL
+PRETRAINED_DIR = "/content/drive/MyDrive/super-resolution/pretrained"
 
 # ==================== MODEL CONFIG ====================
-# These MUST match the settings used during training (from train_config.yaml)
 MODEL_CONFIG = {
     "scale": 4,
     "num_experts": 3,
@@ -61,7 +106,6 @@ MODEL_CONFIG = {
     "refine_channels": 64,
     "num_bands": 3,
     "block_size": 8,
-    # All improvements enabled (as per Phase 5 training)
     "enable_hierarchical": True,
     "enable_multi_domain_freq": True,
     "enable_lka": True,
@@ -76,50 +120,24 @@ MODEL_CONFIG = {
 # Device configuration
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # NOTE: FP16 is DISABLED because HAT does not support half precision.
-# All inference runs in FP32.
 USE_FP16 = False
 
-"""
-Championship SR - Google Colab Inference Script
-=================================================
-Run 4× super-resolution on DIV2K test images using the
-CompleteEnhancedFusionSR model (Phase 5 checkpoint).
-
-Usage on Colab:
-    1. Upload this script and the project repo to your Drive
-    2. Mount Google Drive
-    3. Run all cells
-
-Author: NTIRE SR Team
-"""
 
 # ============================================================================
-# Cell 1: Setup & Installation
+# Cell 4: Add project to path & import model
 # ============================================================================
-# Uncomment these lines when running in Google Colab:
-
-#
-# # Clone the project repo
-
-
-# ============================================================================
-# Cell 3: Add project to path & import model
-# ============================================================================
-
-# Add the project root to the Python path so we can import from src/
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.models.enhanced_fusion import CompleteEnhancedFusionSR
 from src.models import expert_loader
 
 
-def build_expert_ensemble(device: str = "cuda") -> expert_loader.ExpertEnsemble:
-    """
-    Build the ExpertEnsemble with the 3 frozen experts: HAT, DAT, NAFNet.
+# ============================================================================
+# Cell 5: Model Building & Checkpoint Loading
+# ============================================================================
 
-    The expert ensemble is needed to construct the full model architecture
-    so that checkpoint loading works (state_dict keys must match).
-    """
+def build_expert_ensemble(device: str = "cuda") -> expert_loader.ExpertEnsemble:
+    """Build the ExpertEnsemble with the 3 frozen experts: HAT, DAT, NAFNet."""
     print("=" * 60)
     print("LOADING EXPERT MODELS")
     print("=" * 60)
@@ -129,14 +147,12 @@ def build_expert_ensemble(device: str = "cuda") -> expert_loader.ExpertEnsemble:
         device=device,
     )
 
-    # Expert checkpoint paths
     expert_paths = {
         "hat": os.path.join(PRETRAINED_DIR, "hat", "HAT-L_SRx4_ImageNet-pretrain.pth"),
         "dat": os.path.join(PRETRAINED_DIR, "dat", "DAT_x4.pth"),
         "nafnet": os.path.join(PRETRAINED_DIR, "nafnet", "NAFNet-SIDD-width64.pth"),
     }
 
-    # Verify expert weight files exist
     for name, path in expert_paths.items():
         if os.path.exists(path):
             print(f"  ✓ Found {name} weights: {os.path.basename(path)}")
@@ -145,7 +161,6 @@ def build_expert_ensemble(device: str = "cuda") -> expert_loader.ExpertEnsemble:
             print(f"    Expert will be initialized with random weights.")
             print(f"    This is OK — trained checkpoint will overwrite them.")
 
-    # Load experts (they'll be frozen during inference anyway)
     results = ensemble.load_all_experts(
         checkpoint_paths=expert_paths,
         freeze=True,
@@ -159,19 +174,13 @@ def build_expert_ensemble(device: str = "cuda") -> expert_loader.ExpertEnsemble:
 
 
 def build_model(device: str = "cuda") -> CompleteEnhancedFusionSR:
-    """
-    Build the CompleteEnhancedFusionSR model matching the training config.
-
-    Returns the model with random weights — checkpoint loading happens next.
-    """
+    """Build the CompleteEnhancedFusionSR model matching the training config."""
     print("\n" + "=" * 60)
     print("BUILDING MODEL")
     print("=" * 60)
 
-    # Step 1: Build expert ensemble
     ensemble = build_expert_ensemble(device)
 
-    # Step 2: Build the fusion model with matching architecture params
     model = CompleteEnhancedFusionSR(
         expert_ensemble=ensemble,
         num_experts=MODEL_CONFIG["num_experts"],
@@ -195,7 +204,6 @@ def build_model(device: str = "cuda") -> CompleteEnhancedFusionSR:
 
     model = model.to(device)
 
-    # Count parameters
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     frozen_params = total_params - trainable_params
@@ -213,10 +221,9 @@ def load_checkpoint(model: CompleteEnhancedFusionSR, checkpoint_path: str, devic
     """
     Load the trained checkpoint into the model.
 
-    IMPORTANT: Phase 5 was trained in CACHED MODE (expert_ensemble=None),
+    Phase 5 was trained in CACHED MODE (expert_ensemble=None),
     so the checkpoint only contains FUSION component weights (~1M params).
-    Expert weights (HAT, DAT, NAFNet ~170M params) are loaded separately
-    from pretrained files in build_expert_ensemble().
+    Expert weights (HAT, DAT, NAFNet ~170M params) are loaded separately.
     """
     print("\n" + "=" * 60)
     print("LOADING CHECKPOINT")
@@ -228,10 +235,8 @@ def load_checkpoint(model: CompleteEnhancedFusionSR, checkpoint_path: str, devic
             f"Please upload the checkpoint to the correct path."
         )
 
-    # Load checkpoint
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
-    # Show checkpoint info
     epoch = checkpoint.get("epoch", "unknown")
     metrics = checkpoint.get("metrics", {})
     timestamp = checkpoint.get("timestamp", "unknown")
@@ -242,32 +247,24 @@ def load_checkpoint(model: CompleteEnhancedFusionSR, checkpoint_path: str, devic
         for k, v in metrics.items():
             print(f"  {k}:      {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
 
-    # Load FUSION weights only from checkpoint
-    # The checkpoint was trained in cached mode (expert_ensemble=None),
-    # so it only contains fusion/frequency/refinement weights.
-    # Expert weights are already loaded from pretrained files.
     ckpt_state = checkpoint.get("model_state_dict", checkpoint)
     model_state = model.state_dict()
 
-    # Count what we're loading
     loaded_count = 0
     skipped_count = 0
 
     for key, param in ckpt_state.items():
-        # CRITICAL FIX: Strip common prefixes from checkpoint keys
-        # DataParallel adds 'module.', some wrappers add 'model.'
         clean_key = key
         for prefix in ['module.', 'model.']:
             if clean_key.startswith(prefix):
                 clean_key = clean_key[len(prefix):]
 
         if clean_key in model_state:
-            # Shape check
             if param.shape == model_state[clean_key].shape:
                 model_state[clean_key] = param
                 loaded_count += 1
             else:
-                print(f"  \u26a0 Shape mismatch: {key} "
+                print(f"  ⚠ Shape mismatch: {key} "
                       f"(ckpt: {param.shape}, "
                       f"model: {model_state[clean_key].shape})")
                 skipped_count += 1
@@ -276,18 +273,16 @@ def load_checkpoint(model: CompleteEnhancedFusionSR, checkpoint_path: str, devic
 
     model.load_state_dict(model_state, strict=False)
 
-    # Count expert vs fusion keys in current model
     expert_keys = sum(1 for k in model_state if k.startswith("expert_ensemble."))
     fusion_keys = len(model_state) - expert_keys
 
-    print(f"\n  \u2713 Loaded {loaded_count} checkpoint weight tensors")
-    print(f"  \u2139 Skipped {skipped_count} keys (not in model or shape mismatch)")
-    print(f"  \u2139 Expert weights ({expert_keys} tensors): loaded from pretrained files")
-    print(f"  \u2139 Fusion weights ({fusion_keys} tensors): loaded from checkpoint")
+    print(f"\n  ✓ Loaded {loaded_count} checkpoint weight tensors")
+    print(f"  ℹ Skipped {skipped_count} keys (not in model or shape mismatch)")
+    print(f"  ℹ Expert weights ({expert_keys} tensors): loaded from pretrained files")
+    print(f"  ℹ Fusion weights ({fusion_keys} tensors): loaded from checkpoint")
 
-    # CRITICAL: Detect silent load failure
     if loaded_count == 0:
-        print("\n  \u274c FATAL ERROR: 0 fusion weights loaded from checkpoint!")
+        print("\n  ❌ FATAL ERROR: 0 fusion weights loaded from checkpoint!")
         print("    Checkpoint keys do not match model keys.")
         print("    First 5 checkpoint keys:")
         for i, k in enumerate(list(ckpt_state.keys())[:5]):
@@ -304,97 +299,261 @@ def load_checkpoint(model: CompleteEnhancedFusionSR, checkpoint_path: str, devic
 
 
 # ============================================================================
-# Cell 4: Image Loading Utilities
+# Cell 6: Image Loading Utilities
 # ============================================================================
 
 def load_image(path: str) -> torch.Tensor:
-    """
-    Load an image and convert to a float32 tensor in [0, 1] range.
-
-    Args:
-        path: Path to the image file
-
-    Returns:
-        Tensor of shape [1, 3, H, W] in [0, 1] range
-    """
+    """Load an image → float32 tensor [1, 3, H, W] in [0, 1]."""
     img = Image.open(path).convert("RGB")
-    img_np = np.array(img).astype(np.float32) / 255.0  # [H, W, 3], [0, 1]
-    img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W]
+    img_np = np.array(img).astype(np.float32) / 255.0
+    img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0)
     return img_tensor
 
 
 def save_image(tensor: torch.Tensor, path: str):
-    """
-    Save a tensor as a PNG image.
-
-    Args:
-        tensor: Image tensor of shape [1, 3, H, W] or [3, H, W] in [0, 1] range
-        path: Output file path
-    """
+    """Save a tensor as a PNG image."""
     if tensor.dim() == 4:
         tensor = tensor.squeeze(0)
-
-    # Clamp to [0, 1] and convert to uint8
     tensor = tensor.clamp(0, 1)
     img_np = (tensor.permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
-
     img = Image.fromarray(img_np)
     img.save(path, format="PNG")
 
 
 def get_test_images(test_dir: str) -> list:
-    """
-    Get sorted list of test image paths from the LR directory.
-
-    Args:
-        test_dir: Path to the test LR images directory
-
-    Returns:
-        Sorted list of image file paths
-    """
+    """Get sorted list of test image paths from a directory."""
     extensions = ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tif", "*.tiff")
     image_paths = []
     for ext in extensions:
         image_paths.extend(glob.glob(os.path.join(test_dir, ext)))
-
     image_paths.sort()
     return image_paths
 
 
+def get_hr_path_for_lr(lr_path: str, hr_dir: str) -> str:
+    """
+    Given a LR image path like '0801x4.png', find the matching HR image.
+    HR images are typically named '0801.png' (without the x4 suffix).
+    """
+    lr_name = os.path.basename(lr_path)
+    # Remove the 'x4' suffix: '0801x4.png' → '0801.png'
+    hr_name = lr_name.replace("x4", "")
+    hr_path = os.path.join(hr_dir, hr_name)
+    if os.path.exists(hr_path):
+        return hr_path
+    # Fallback: try with same name
+    hr_path_same = os.path.join(hr_dir, lr_name)
+    if os.path.exists(hr_path_same):
+        return hr_path_same
+    return None
+
+
 # ============================================================================
-# Cell 5: Tiled Inference (for large images that cause OOM)
+# Cell 7: PSNR & SSIM Computation (Y-channel, border-cropped)
+# ============================================================================
+
+def calculate_psnr_ssim(sr_path: str, hr_path: str, border: int = 4):
+    """
+    Calculate PSNR and SSIM on the Y channel (YCbCr space) with border cropping.
+    This matches the standard SR evaluation protocol (DIV2K / NTIRE).
+
+    Args:
+        sr_path: Path to super-resolved image
+        hr_path: Path to ground-truth HR image
+        border: Number of pixels to crop from each border
+
+    Returns:
+        (psnr, ssim) tuple
+    """
+    from skimage.metrics import structural_similarity
+
+    # Read images as uint8 RGB
+    sr_img = cv2.imread(sr_path, cv2.IMREAD_UNCHANGED)
+    hr_img = cv2.imread(hr_path, cv2.IMREAD_UNCHANGED)
+
+    if sr_img is None or hr_img is None:
+        print(f"  ⚠ Could not read images for PSNR/SSIM")
+        return 0.0, 0.0
+
+    # Convert BGR → RGB
+    sr_img = cv2.cvtColor(sr_img, cv2.COLOR_BGR2RGB)
+    hr_img = cv2.cvtColor(hr_img, cv2.COLOR_BGR2RGB)
+
+    # Ensure matching shapes (crop to minimum)
+    min_h = min(sr_img.shape[0], hr_img.shape[0])
+    min_w = min(sr_img.shape[1], hr_img.shape[1])
+    sr_img = sr_img[:min_h, :min_w, :]
+    hr_img = hr_img[:min_h, :min_w, :]
+
+    # Crop border
+    if border > 0:
+        sr_img = sr_img[border:-border, border:-border, :]
+        hr_img = hr_img[border:-border, border:-border, :]
+
+    # Convert to Y channel (YCbCr)
+    sr_y = cv2.cvtColor(sr_img, cv2.COLOR_RGB2YCrCb)[:, :, 0].astype(np.float64)
+    hr_y = cv2.cvtColor(hr_img, cv2.COLOR_RGB2YCrCb)[:, :, 0].astype(np.float64)
+
+    # PSNR
+    mse = np.mean((sr_y - hr_y) ** 2)
+    if mse == 0:
+        psnr = float('inf')
+    else:
+        psnr = 10 * np.log10(255.0 ** 2 / mse)
+
+    # SSIM
+    ssim = structural_similarity(sr_y, hr_y, data_range=255.0)
+
+    return psnr, ssim
+
+
+# ============================================================================
+# Cell 8: Full IQA Metrics (pyiqa-based)
+# ============================================================================
+
+class SRMetrics:
+    """
+    Comprehensive super-resolution quality metrics using pyiqa.
+
+    Full-Reference metrics (need HR ground truth):
+        - LPIPS: Learned Perceptual Image Patch Similarity (lower = better)
+        - DISTS: Deep Image Structure and Texture Similarity (lower = better)
+
+    No-Reference metrics (SR image only):
+        - NIQE:    Natural Image Quality Evaluator (lower = better)
+        - MUSIQ:   Multi-scale Image Quality (higher = better, 0-100)
+        - MANIQA:  Multi-dimension Attention NR IQA (higher = better)
+        - CLIP-IQA: CLIP-based Image Quality Assessment (higher = better)
+    """
+
+    def __init__(self, device="cuda"):
+        import pyiqa
+        self.device = device
+        print("\n  Loading pyiqa metric models...")
+        self.metrics = {}
+        metric_names = ['lpips', 'dists', 'niqe', 'musiq', 'maniqa', 'clipiqa']
+        for name in metric_names:
+            try:
+                self.metrics[name] = pyiqa.create_metric(name, device=device)
+                print(f"    ✓ {name}")
+            except Exception as e:
+                print(f"    ⚠ Failed to load {name}: {e}")
+        print(f"  Loaded {len(self.metrics)}/{len(metric_names)} metrics\n")
+
+    def compute(self, sr_tensor: torch.Tensor, hr_tensor: torch.Tensor = None) -> dict:
+        """
+        Compute all available metrics for a single image.
+
+        Args:
+            sr_tensor: SR image tensor [1, C, H, W] in [0, 1]
+            hr_tensor: HR ground-truth tensor [1, C, H, W] in [0, 1] (optional)
+
+        Returns:
+            Dictionary of metric_name → value
+        """
+        result = {}
+        sr = sr_tensor.to(self.device)
+
+        if hr_tensor is not None:
+            hr = hr_tensor.to(self.device)
+            # Ensure matching spatial dims
+            if sr.shape != hr.shape:
+                min_h = min(sr.shape[2], hr.shape[2])
+                min_w = min(sr.shape[3], hr.shape[3])
+                sr = sr[:, :, :min_h, :min_w]
+                hr = hr[:, :, :min_h, :min_w]
+        else:
+            hr = None
+
+        try:
+            # Full-Reference metrics
+            if hr is not None:
+                if 'lpips' in self.metrics:
+                    result['LPIPS'] = self.metrics['lpips'](sr, hr).item()
+                if 'dists' in self.metrics:
+                    result['DISTS'] = self.metrics['dists'](sr, hr).item()
+
+            # No-Reference metrics
+            if 'niqe' in self.metrics:
+                result['NIQE'] = self.metrics['niqe'](sr).item()
+            if 'musiq' in self.metrics:
+                result['MUSIQ'] = self.metrics['musiq'](sr).item()
+            if 'maniqa' in self.metrics:
+                result['MANIQA'] = self.metrics['maniqa'](sr).item()
+            if 'clipiqa' in self.metrics:
+                result['CLIP-IQA'] = self.metrics['clipiqa'](sr).item()
+        except Exception as e:
+            print(f"    ⚠ Metric computation error: {e}")
+
+        return result
+
+
+def compute_ntire_total_score(avg_metrics: dict) -> float:
+    """
+    Compute the NTIRE-style weighted total score from average metrics.
+    This matches the official eval.py scoring formula.
+
+    Score components:
+        LPIPS:    (1 - value)
+        DISTS:    (1 - value)
+        NIQE:     max(0, (10 - value) / 10)
+        CLIP-IQA: value
+        MANIQA:   value
+        MUSIQ:    value / 100
+    """
+    total = 0.0
+    components = {}
+
+    if 'LPIPS' in avg_metrics:
+        s = 1 - avg_metrics['LPIPS']
+        total += s
+        components['LPIPS Score'] = s
+
+    if 'DISTS' in avg_metrics:
+        s = 1 - avg_metrics['DISTS']
+        total += s
+        components['DISTS Score'] = s
+
+    if 'NIQE' in avg_metrics:
+        s = max(0, (10 - avg_metrics['NIQE']) / 10)
+        total += s
+        components['NIQE Score'] = s
+
+    if 'CLIP-IQA' in avg_metrics:
+        s = avg_metrics['CLIP-IQA']
+        total += s
+        components['CLIP-IQA Score'] = s
+
+    if 'MANIQA' in avg_metrics:
+        s = avg_metrics['MANIQA']
+        total += s
+        components['MANIQA Score'] = s
+
+    if 'MUSIQ' in avg_metrics:
+        s = avg_metrics['MUSIQ'] / 100
+        total += s
+        components['MUSIQ Score'] = s
+
+    return total, components
+
+
+# ============================================================================
+# Cell 9: Tiled Inference (for large images that cause OOM)
 # ============================================================================
 
 def tiled_forward(model, lr_img, tile_size=64, overlap=8, scale=4, device="cuda"):
     """
-    Process a large image by splitting into overlapping tiles.
-
-    This is the standard approach for SR inference on images larger
-    than what fits in GPU memory. Each LR tile is processed separately,
-    and the SR outputs are blended in the overlap regions.
-
-    Args:
-        model: The SR model
-        lr_img: Input LR tensor [1, 3, H, W]
-        tile_size: Size of each LR tile (matches training patch size)
-        overlap: Overlap between adjacent tiles in LR space
-        scale: Upscaling factor
-        device: Device
-
-    Returns:
-        SR output tensor [1, 3, H*scale, W*scale]
+    Process a large image by splitting into overlapping tiles with
+    raised-cosine blending for smooth transitions.
     """
     _, _, h, w = lr_img.shape
     sr_h, sr_w = h * scale, w * scale
 
-    # Output tensor and weight map for blending
     sr_output = torch.zeros(1, 3, sr_h, sr_w, device=device)
     weight_map = torch.zeros(1, 1, sr_h, sr_w, device=device)
 
-    # Step size between tiles
     step = tile_size - overlap
 
-    # Generate tile positions
     y_positions = list(range(0, h - tile_size + 1, step))
     if y_positions[-1] + tile_size < h:
         y_positions.append(h - tile_size)
@@ -403,33 +562,22 @@ def tiled_forward(model, lr_img, tile_size=64, overlap=8, scale=4, device="cuda"
     if x_positions[-1] + tile_size < w:
         x_positions.append(w - tile_size)
 
-    total_tiles = len(y_positions) * len(x_positions)
-    tile_idx = 0
-
     for y in y_positions:
         for x in x_positions:
-            tile_idx += 1
-
-            # Extract LR tile
             lr_tile = lr_img[:, :, y:y+tile_size, x:x+tile_size]
 
-            # Process tile
             torch.cuda.empty_cache()
             sr_tile = model(lr_tile)
 
-            # SR coordinates
             sy, sx = y * scale, x * scale
             st = tile_size * scale
 
-            # Create soft blending weight (raised cosine window)
-            # This ensures smooth transitions between tiles
             wy = torch.ones(st, device=device)
             wx = torch.ones(st, device=device)
 
-            blend = min(overlap * scale, st // 4)  # Blend region in SR space
+            blend = min(overlap * scale, st // 4)
             if blend > 0:
                 ramp = torch.linspace(0, 1, blend, device=device)
-                # Fade in at top/left, fade out at bottom/right
                 if y > 0:
                     wy[:blend] = ramp
                 if y + tile_size < h:
@@ -441,18 +589,15 @@ def tiled_forward(model, lr_img, tile_size=64, overlap=8, scale=4, device="cuda"
 
             weight = (wy.unsqueeze(1) * wx.unsqueeze(0)).unsqueeze(0).unsqueeze(0)
 
-            # Accumulate
             sr_output[:, :, sy:sy+st, sx:sx+st] += sr_tile * weight
             weight_map[:, :, sy:sy+st, sx:sx+st] += weight
 
-    # Normalize by weights
     sr_output = sr_output / weight_map.clamp(min=1e-8)
-
     return sr_output
 
 
 # ============================================================================
-# Cell 5b: 8x Test-Time Augmentation (TTA) — Memory-Safe
+# Cell 10: 8x Test-Time Augmentation (TTA) — Memory-Safe
 # ============================================================================
 
 def forward_tta(
@@ -465,69 +610,41 @@ def forward_tta(
     device: str = "cuda",
 ) -> torch.Tensor:
     """
-    8x geometric self-ensemble Test-Time Augmentation (memory-safe).
-    
-    Applies all 8 combinations of horizontal flip × 90° rotations,
-    runs each through the model, reverses the transformation on the
-    SR output, and averages all 8 predictions in FP32.
-    
-    Memory safety: Each augmentation's output is detached and moved to
-    CPU immediately, then CUDA cache is cleared before the next pass.
-    Final averaging happens on CPU, result is moved back to device.
-    
+    8x geometric self-ensemble TTA (memory-safe).
+    Applies all 8 combinations of horizontal flip × 90° rotations.
+    Each output is moved to CPU immediately to prevent OOM.
     Typical gain: +0.1 to +0.2 dB PSNR (free, no retraining needed).
-    Cost: 8× inference time per image.
-    
-    Args:
-        model: The SR model
-        lr_img: Input LR tensor [1, 3, H, W] on device
-        use_tiling: Whether to use tiled inference for each augmentation
-        tile_size: Tile size for tiled inference (LR space)
-        overlap: Overlap between tiles (LR space)
-        scale: Upscaling factor
-        device: Device
-        
-    Returns:
-        Averaged SR output [1, 3, H*scale, W*scale] on device
     """
     outputs = []
-    
+
     for hflip in [False, True]:
         for rot in [0, 1, 2, 3]:
-            # 1. Apply geometric transform to LR input
             img_t = lr_img.clone()
             if hflip:
-                img_t = torch.flip(img_t, [3])  # horizontal flip
+                img_t = torch.flip(img_t, [3])
             if rot > 0:
-                img_t = torch.rot90(img_t, rot, [2, 3])  # rotate 90° × rot
-            
-            # 2. Forward pass
+                img_t = torch.rot90(img_t, rot, [2, 3])
+
             if use_tiling:
                 sr_t = tiled_forward(model, img_t, tile_size, overlap, scale, device)
             else:
                 sr_t = model(img_t)
-            
-            # 3. Reverse the transform on SR output
+
             if rot > 0:
                 sr_t = torch.rot90(sr_t, -rot, [2, 3])
             if hflip:
                 sr_t = torch.flip(sr_t, [3])
-            
-            # MEMORY SAFETY: Move to CPU to prevent GPU OOM
-            # 8 SR images at 2560×2560×3 float32 = ~600 MB on GPU
+
             outputs.append(sr_t.detach().cpu())
             del sr_t, img_t
             torch.cuda.empty_cache()
-    
-    # 4. Average all 8 predictions on CPU (FP32 for precision)
+
     sr_final = torch.stack(outputs, dim=0).float().mean(dim=0)
-    
-    # Move result back to device for saving
     return sr_final.to(device)
 
 
 # ============================================================================
-# Cell 6: Inference Loop (with 8x TTA + OOM-safe tiling + resume)
+# Cell 11: Inference Loop (with 8x TTA + OOM-safe tiling + resume + live PSNR)
 # ============================================================================
 
 @torch.no_grad()
@@ -535,29 +652,34 @@ def run_inference(
     model: CompleteEnhancedFusionSR,
     test_dir: str,
     output_dir: str,
+    hr_dir: str = None,
     device: str = "cuda",
     use_fp16: bool = False,
 ):
     """
-    Run inference on all test images with OOM-safe tiling and resume support.
-
-    - Skips images whose output already exists (resume from crash)
-    - Falls back to tiled inference if a full-image forward causes OOM
+    Run inference on all test images with:
+    - OOM-safe tiling fallback
+    - Resume support (skip existing outputs)
+    - Live PSNR/SSIM feedback if HR images available
     """
     print("\n" + "=" * 60)
     print("RUNNING INFERENCE")
     print("=" * 60)
 
-    # Create output directory
     os.makedirs(output_dir, exist_ok=True)
 
-    # Get test images
     image_paths = get_test_images(test_dir)
 
     if not image_paths:
         print(f"  ⚠ No images found in: {test_dir}")
-        print(f"    Expected .png files in the directory.")
-        return
+        return [], 0
+
+    # Check HR availability
+    has_hr = hr_dir and os.path.isdir(hr_dir)
+    if has_hr:
+        print(f"  ✓ HR ground truth: {hr_dir}")
+    else:
+        print(f"  ℹ No HR ground truth — PSNR/SSIM will be computed after inference")
 
     print(f"  Found {len(image_paths)} test images")
     print(f"  Output directory: {output_dir}")
@@ -574,32 +696,29 @@ def run_inference(
 
     for i, img_path in enumerate(tqdm(image_paths, desc="Super-resolving")):
         img_name = os.path.basename(img_path)
-        # NTIRE requirement: output file must keep the SAME NAME as input
-        # e.g., "0901x4.png" → "0901x4.png"
         output_path = os.path.join(output_dir, img_name)
 
-        # ---- Resume support: skip if output already exists ----
+        # ---- Resume support ----
         if os.path.exists(output_path):
             skipped += 1
             continue
 
-        # Load image (always FP32 — HAT doesn't support FP16)
+        # Load image (always FP32)
         lr_img = load_image(img_path).to(device)
+        _, _, lr_h, lr_w = lr_img.shape
 
-        # Run model (try full image first, fall back to tiled)
+        # Run model
         start_time = time.time()
         used_tiling = False
 
         try:
             torch.cuda.empty_cache()
-            # 8x TTA: geometric self-ensemble for +0.1-0.2 dB free boost
             sr_img = forward_tta(model, lr_img, use_tiling=False, device=device)
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
                 torch.cuda.empty_cache()
-                tqdm.write(f"  \u26a0 OOM on {img_name}, switching to tiled TTA (128px)...")
+                tqdm.write(f"  ⚠ OOM on {img_name}, switching to tiled TTA (128px)...")
                 try:
-                    # Tiled TTA: each of the 8 augmentations uses tiling
                     sr_img = forward_tta(
                         model, lr_img,
                         use_tiling=True, tile_size=128, overlap=32,
@@ -610,7 +729,7 @@ def run_inference(
                 except RuntimeError as e2:
                     if "out of memory" in str(e2).lower():
                         torch.cuda.empty_cache()
-                        tqdm.write(f"  \u26a0\u26a0 Still OOM, trying 96px tiled TTA...")
+                        tqdm.write(f"  ⚠⚠ Still OOM, trying 96px tiled TTA...")
                         sr_img = forward_tta(
                             model, lr_img,
                             use_tiling=True, tile_size=96, overlap=24,
@@ -627,18 +746,22 @@ def run_inference(
         total_time += elapsed
         processed += 1
 
-        # Save output
+        # Save SR output
         save_image(sr_img, output_path)
+
+        # Compute live PSNR/SSIM if HR available
+        sr_h, sr_w = lr_h * 4, lr_w * 4
+        psnr_str = ""
+        if has_hr:
+            hr_path = get_hr_path_for_lr(img_path, hr_dir)
+            if hr_path:
+                psnr_val, ssim_val = calculate_psnr_ssim(output_path, hr_path)
+                psnr_str = f" | PSNR: {psnr_val:.2f} dB, SSIM: {ssim_val:.4f}"
 
         # Free memory
         del sr_img, lr_img
         torch.cuda.empty_cache()
 
-        # Store result info (use img dimensions from the tensor we already loaded)
-        img_for_info = load_image(img_path)
-        lr_h, lr_w = img_for_info.shape[2], img_for_info.shape[3]
-        sr_h, sr_w = lr_h * 4, lr_w * 4
-        del img_for_info
         tile_tag = " [TILED]" if used_tiling else ""
         results.append({
             "name": img_name,
@@ -651,7 +774,7 @@ def run_inference(
         if i < 3 or (i + 1) % 20 == 0 or used_tiling:
             tqdm.write(
                 f"  {img_name}: {lr_w}×{lr_h} → {sr_w}×{sr_h} "
-                f"({elapsed:.2f}s){tile_tag}"
+                f"({elapsed:.2f}s){tile_tag}{psnr_str}"
             )
 
     # Summary
@@ -666,67 +789,316 @@ def run_inference(
     print(f"  Average time:     {avg_time:.2f}s per image")
     print(f"  Output saved to:  {output_dir}")
 
-
     return results, avg_time
 
 
 # ============================================================================
-# Cell 6: Visualization (Optional)
+# Cell 12: Compute All Metrics
+# ============================================================================
+
+@torch.no_grad()
+def compute_all_metrics(
+    sr_dir: str,
+    hr_dir: str,
+    device: str = "cuda",
+) -> dict:
+    """
+    Compute all SR quality metrics for every image in sr_dir vs hr_dir.
+
+    Returns:
+        Dictionary mapping filename → {metric_name: value, ...}
+    """
+    print("\n" + "=" * 60)
+    print("COMPUTING ALL METRICS")
+    print("=" * 60)
+
+    sr_paths = sorted(get_test_images(sr_dir))
+    # Filter out comparison images
+    sr_paths = [p for p in sr_paths if "comparison" not in os.path.basename(p)]
+
+    if not sr_paths:
+        print("  ⚠ No SR images found!")
+        return {}
+
+    has_hr = hr_dir and os.path.isdir(hr_dir)
+    if has_hr:
+        print(f"  ✓ HR directory: {hr_dir}")
+        print(f"  → Full-reference metrics (PSNR, SSIM, LPIPS, DISTS) will be computed")
+    else:
+        print(f"  ℹ No HR directory — only no-reference metrics will be computed")
+
+    print(f"  Found {len(sr_paths)} SR images to evaluate")
+    print()
+
+    # Initialize pyiqa metrics
+    iqa = SRMetrics(device=device)
+
+    all_results = {}
+
+    for sr_path in tqdm(sr_paths, desc="Computing metrics"):
+        img_name = os.path.basename(sr_path)
+
+        # Load SR image as tensor
+        sr_tensor = load_image(sr_path).to(device)
+
+        # Try to find matching HR image
+        hr_tensor = None
+        hr_path = None
+        if has_hr:
+            hr_path = get_hr_path_for_lr(sr_path, hr_dir)
+            if hr_path:
+                hr_tensor = load_image(hr_path).to(device)
+
+        # --- PSNR & SSIM (Y-channel, border=4) ---
+        img_metrics = {}
+        if hr_path:
+            psnr_val, ssim_val = calculate_psnr_ssim(sr_path, hr_path, border=4)
+            img_metrics['psnr'] = psnr_val
+            img_metrics['ssim'] = ssim_val
+
+        # --- pyiqa metrics (LPIPS, DISTS, NIQE, MUSIQ, MANIQA, CLIP-IQA) ---
+        iqa_metrics = iqa.compute(sr_tensor, hr_tensor)
+        img_metrics.update(iqa_metrics)
+
+        all_results[img_name] = img_metrics
+
+        # Free memory
+        del sr_tensor
+        if hr_tensor is not None:
+            del hr_tensor
+        torch.cuda.empty_cache()
+
+    # Compute averages
+    if all_results:
+        all_keys = set()
+        for v in all_results.values():
+            all_keys.update(v.keys())
+        all_keys = sorted(all_keys)
+
+        avg_metrics = {}
+        for key in all_keys:
+            values = [v.get(key, 0) for v in all_results.values() if key in v]
+            if values:
+                avg_metrics[key] = np.mean(values)
+
+        # NTIRE Total Score
+        total_score, score_components = compute_ntire_total_score(avg_metrics)
+        avg_metrics['Total Score'] = total_score
+
+        # Print summary
+        print("\n" + "=" * 60)
+        print("METRICS SUMMARY")
+        print("=" * 60)
+        print(f"  {'Metric':<15} {'Average':>12}")
+        print(f"  {'─' * 15} {'─' * 12}")
+        for key in all_keys:
+            if key in avg_metrics:
+                print(f"  {key:<15} {avg_metrics[key]:>12.4f}")
+
+        print(f"\n  {'─' * 28}")
+        for comp_name, comp_val in score_components.items():
+            print(f"  {comp_name:<18} {comp_val:>9.4f}")
+        print(f"  {'─' * 28}")
+        print(f"  {'NTIRE Total Score':<18} {total_score:>9.4f}")
+        print(f"  {'─' * 28}")
+
+        return all_results, avg_metrics
+    else:
+        return {}, {}
+
+
+# ============================================================================
+# Cell 13: Save Metrics to Drive
+# ============================================================================
+
+def save_metrics_to_drive(
+    all_results: dict,
+    avg_metrics: dict,
+    metrics_dir: str,
+):
+    """
+    Save per-image metrics as CSV and average summary as TXT to Google Drive.
+    """
+    print("\n" + "=" * 60)
+    print("SAVING METRICS TO DRIVE")
+    print("=" * 60)
+
+    os.makedirs(metrics_dir, exist_ok=True)
+
+    if not all_results:
+        print("  ⚠ No metrics to save!")
+        return
+
+    # --- Per-image CSV ---
+    csv_path = os.path.join(metrics_dir, "per_image_metrics.csv")
+
+    all_keys = set()
+    for v in all_results.values():
+        all_keys.update(v.keys())
+    all_keys = sorted(all_keys)
+
+    with open(csv_path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Filename'] + list(all_keys))
+        for filename in sorted(all_results.keys()):
+            values = all_results[filename]
+            row = [filename] + [f"{values.get(key, ''):.6f}" if isinstance(values.get(key, ''), float) else str(values.get(key, '')) for key in all_keys]
+            writer.writerow(row)
+
+    print(f"  ✓ Per-image CSV:   {csv_path}")
+
+    # --- Average summary TXT ---
+    summary_path = os.path.join(metrics_dir, "metrics_summary.txt")
+
+    with open(summary_path, 'w') as f:
+        f.write("Championship SR — Metrics Summary\n")
+        f.write("=" * 50 + "\n\n")
+        f.write(f"Number of images evaluated: {len(all_results)}\n\n")
+
+        f.write("Average Metrics:\n")
+        f.write("-" * 35 + "\n")
+        for key, value in sorted(avg_metrics.items()):
+            if key != 'Total Score':
+                f.write(f"  {key:<15} {value:.6f}\n")
+
+        f.write("\n")
+        f.write("NTIRE Scoring:\n")
+        f.write("-" * 35 + "\n")
+
+        total_score, components = compute_ntire_total_score(avg_metrics)
+        for comp_name, comp_val in components.items():
+            f.write(f"  {comp_name:<18} {comp_val:.6f}\n")
+        f.write(f"  {'─' * 30}\n")
+        f.write(f"  {'TOTAL SCORE':<18} {total_score:.6f}\n")
+
+    print(f"  ✓ Summary TXT:     {summary_path}")
+
+    # --- JSON (machine-readable) ---
+    json_path = os.path.join(metrics_dir, "metrics_results.json")
+    json_data = {
+        "per_image": all_results,
+        "averages": {k: float(v) for k, v in avg_metrics.items()},
+        "num_images": len(all_results),
+    }
+    with open(json_path, 'w') as f:
+        json.dump(json_data, f, indent=2)
+
+    print(f"  ✓ JSON (detailed): {json_path}")
+    print()
+
+
+# ============================================================================
+# Cell 14: Visualization — LR / SR / HR Side-by-Side
 # ============================================================================
 
 def visualize_results(
     test_dir: str,
     output_dir: str,
+    hr_dir: str = None,
     num_samples: int = 4,
     save_path: str = None,
+    per_image_metrics: dict = None,
 ):
     """
-    Display side-by-side LR/SR comparisons.
+    Display side-by-side LR / SR / HR comparisons with metrics overlay.
 
     Args:
-        test_dir: Path to LR test images
+        test_dir:  Path to LR test images
         output_dir: Path to SR output images
+        hr_dir:    Path to HR ground truth (optional, enables 3-column view)
         num_samples: Number of images to display
         save_path: Optional path to save the comparison figure
+        per_image_metrics: Dict of filename → metrics for annotation
     """
     try:
         import matplotlib.pyplot as plt
+        import matplotlib
+        matplotlib.rcParams['font.size'] = 10
     except ImportError:
         print("matplotlib not available, skipping visualization.")
         return
 
     lr_paths = sorted(get_test_images(test_dir))
-    sr_paths = sorted(glob.glob(os.path.join(output_dir, "*.png")))
+    sr_paths = sorted(get_test_images(output_dir))
+    # Filter out comparison files
+    sr_paths = [p for p in sr_paths if "comparison" not in os.path.basename(p)]
 
     if not sr_paths:
         print("No SR images found to visualize.")
         return
 
+    has_hr = hr_dir and os.path.isdir(hr_dir)
+    num_cols = 3 if has_hr else 2
     num_samples = min(num_samples, len(sr_paths))
 
     # Select evenly spaced samples
     indices = np.linspace(0, len(sr_paths) - 1, num_samples, dtype=int)
 
-    fig, axes = plt.subplots(num_samples, 2, figsize=(12, 5 * num_samples))
+    fig, axes = plt.subplots(
+        num_samples, num_cols,
+        figsize=(5 * num_cols, 5 * num_samples),
+    )
     if num_samples == 1:
         axes = axes.reshape(1, -1)
 
     for idx, sample_idx in enumerate(indices):
-        lr_img = Image.open(lr_paths[sample_idx]).convert("RGB")
-        sr_img = Image.open(sr_paths[sample_idx]).convert("RGB")
+        sr_path = sr_paths[sample_idx]
+        sr_name = os.path.basename(sr_path)
 
-        lr_name = os.path.basename(lr_paths[sample_idx])
-        sr_name = os.path.basename(sr_paths[sample_idx])
+        # Find matching LR image
+        lr_match = None
+        for lp in lr_paths:
+            if os.path.basename(lp) == sr_name:
+                lr_match = lp
+                break
+        if lr_match is None and sample_idx < len(lr_paths):
+            lr_match = lr_paths[sample_idx]
 
-        axes[idx, 0].imshow(lr_img)
-        axes[idx, 0].set_title(f"LR Input ({lr_img.size[0]}×{lr_img.size[1]})\n{lr_name}", fontsize=11)
+        # Load images
+        sr_img = Image.open(sr_path).convert("RGB")
+
+        # Column 0: LR
+        if lr_match:
+            lr_img = Image.open(lr_match).convert("RGB")
+            axes[idx, 0].imshow(lr_img)
+            axes[idx, 0].set_title(
+                f"LR Input ({lr_img.size[0]}×{lr_img.size[1]})\n{os.path.basename(lr_match)}",
+                fontsize=10, fontweight="bold"
+            )
+        else:
+            axes[idx, 0].text(0.5, 0.5, "LR not found", ha='center', va='center')
         axes[idx, 0].axis("off")
 
+        # Column 1: SR
+        sr_title = f"SR Output ({sr_img.size[0]}×{sr_img.size[1]})\n{sr_name}"
+        if per_image_metrics and sr_name in per_image_metrics:
+            m = per_image_metrics[sr_name]
+            if 'psnr' in m and 'ssim' in m:
+                sr_title += f"\nPSNR: {m['psnr']:.2f} dB | SSIM: {m['ssim']:.4f}"
+            if 'LPIPS' in m:
+                sr_title += f" | LPIPS: {m['LPIPS']:.4f}"
         axes[idx, 1].imshow(sr_img)
-        axes[idx, 1].set_title(f"SR Output ({sr_img.size[0]}×{sr_img.size[1]})\n{sr_name}", fontsize=11)
+        axes[idx, 1].set_title(sr_title, fontsize=9)
         axes[idx, 1].axis("off")
 
-    plt.suptitle("Championship SR — 4× Super Resolution Results", fontsize=14, fontweight="bold")
+        # Column 2: HR (if available)
+        if has_hr:
+            hr_path = get_hr_path_for_lr(sr_path, hr_dir)
+            if hr_path:
+                hr_img = Image.open(hr_path).convert("RGB")
+                axes[idx, 2].imshow(hr_img)
+                axes[idx, 2].set_title(
+                    f"HR Ground Truth ({hr_img.size[0]}×{hr_img.size[1]})\n{os.path.basename(hr_path)}",
+                    fontsize=10, fontweight="bold"
+                )
+            else:
+                axes[idx, 2].text(0.5, 0.5, "HR not found", ha='center', va='center')
+            axes[idx, 2].axis("off")
+
+    plt.suptitle(
+        "Championship SR — 4× Super Resolution Results",
+        fontsize=14, fontweight="bold"
+    )
     plt.tight_layout()
 
     if save_path:
@@ -738,27 +1110,15 @@ def visualize_results(
 
 
 # ============================================================================
-# Cell 8: NTIRE Submission Preparation
+# Cell 15: NTIRE Submission Preparation
 # ============================================================================
-
-SUBMISSION_DIR = "/content/drive/MyDrive/super-resolution/submission"
 
 def prepare_submission(output_dir: str, submission_dir: str, avg_time: float = 33.0):
     """
     Prepare submission ZIP for NTIRE Workshop @ CVPR 2026
     Image Super-Resolution (x4) Challenge.
-
-    Creates res.zip containing:
-    - All SR images (same name as input, e.g. 0901x4.png)
-    - readme.txt with runtime info
-
-    Args:
-        output_dir: Directory containing SR output images
-        submission_dir: Where to save res.zip (e.g., Google Drive)
-        avg_time: Average runtime per image in seconds
     """
     import zipfile
-    import shutil
 
     print("\n" + "=" * 60)
     print("PREPARING NTIRE SUBMISSION")
@@ -766,9 +1126,7 @@ def prepare_submission(output_dir: str, submission_dir: str, avg_time: float = 3
 
     os.makedirs(submission_dir, exist_ok=True)
 
-    # Gather all SR output images
     sr_images = sorted(glob.glob(os.path.join(output_dir, "*.png")))
-    # Exclude comparison.png if present
     sr_images = [p for p in sr_images if "comparison" not in os.path.basename(p)]
 
     print(f"  Found {len(sr_images)} SR images")
@@ -777,7 +1135,6 @@ def prepare_submission(output_dir: str, submission_dir: str, avg_time: float = 3
         print("  ⚠ No images found! Run inference first.")
         return
 
-    # Create readme.txt content
     readme_content = f"""runtime per image [s] : {avg_time:.2f}
 CPU[1] / GPU[0] : 0
 Extra Data [1] / No Extra Data [0] : 0
@@ -794,15 +1151,11 @@ Inference: PyTorch, single NVIDIA GPU, FP32, deterministic mode.
 All random seeds fixed for reproducibility (seed=42).
 """
 
-    # Create ZIP (files at root, no subdirectory)
     zip_path = os.path.join(submission_dir, "res.zip")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zipf:
-        # Add all SR images
         for img_path in sr_images:
             zipf.write(img_path, arcname=os.path.basename(img_path))
-
-        # Add readme.txt
         zipf.writestr("readme.txt", readme_content)
 
     zip_size_mb = os.path.getsize(zip_path) / (1024 * 1024)
@@ -816,11 +1169,11 @@ All random seeds fixed for reproducibility (seed=42).
 
 
 # ============================================================================
-# Cell 9: Main Execution
+# Cell 16: Main Execution
 # ============================================================================
 
 def main():
-    """Main entry point for the inference pipeline."""
+    """Main entry point — inference + full metrics + visualization."""
 
     # ---- Reproducibility (required by NTIRE) ----
     torch.manual_seed(42)
@@ -831,13 +1184,15 @@ def main():
         torch.backends.cudnn.benchmark = False
 
     print("╔══════════════════════════════════════════════════════════╗")
-    print("║     Championship SR — DIV2K Test Inference Pipeline     ║")
+    print("║  Championship SR — Inference + Metrics Pipeline        ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
-    print(f"  Device:     {DEVICE}")
-    print(f"  Checkpoint: {os.path.basename(CHECKPOINT_PATH)}")
-    print(f"  Test dir:   {TEST_LR_DIR}")
-    print(f"  Output dir: {OUTPUT_DIR}")
+    print(f"  Device:        {DEVICE}")
+    print(f"  Checkpoint:    {os.path.basename(CHECKPOINT_PATH)}")
+    print(f"  Test LR dir:   {TEST_LR_DIR}")
+    print(f"  Test HR dir:   {TEST_HR_DIR}")
+    print(f"  Output dir:    {OUTPUT_DIR}")
+    print(f"  Metrics dir:   {METRICS_DIR}")
     print()
 
     # ---- Step 1: Build model ----
@@ -847,36 +1202,64 @@ def main():
     load_checkpoint(model, CHECKPOINT_PATH, device=DEVICE)
 
     # ---- CRITICAL: Set model to eval mode ----
-    # Without this, self.training=True and collaborative learning
-    # (which OOMs on full-resolution) would still run during inference
     model.eval()
 
-    # ---- Step 3: Run inference ----
+    # ---- Step 3: Run inference (with live PSNR if HR available) ----
     results, avg_time = run_inference(
         model=model,
         test_dir=TEST_LR_DIR,
         output_dir=OUTPUT_DIR,
+        hr_dir=TEST_HR_DIR,
         device=DEVICE,
         use_fp16=USE_FP16,
     )
 
-    # ---- Step 4: Prepare submission ZIP ----
+    # ---- Free the model to reclaim GPU memory for metrics ----
+    del model
+    torch.cuda.empty_cache()
+    print("\n  ✓ Model freed from GPU — memory available for metrics")
+
+    # ---- Step 4: Compute ALL metrics (PSNR, SSIM, LPIPS, DISTS, NIQE, ...) ----
+    all_results, avg_metrics = compute_all_metrics(
+        sr_dir=OUTPUT_DIR,
+        hr_dir=TEST_HR_DIR,
+        device=DEVICE,
+    )
+
+    # ---- Step 5: Save metrics to Drive ----
+    save_metrics_to_drive(
+        all_results=all_results,
+        avg_metrics=avg_metrics,
+        metrics_dir=METRICS_DIR,
+    )
+
+    # ---- Step 6: Prepare submission ZIP ----
     prepare_submission(
         output_dir=OUTPUT_DIR,
         submission_dir=SUBMISSION_DIR,
         avg_time=avg_time,
     )
 
-    # ---- Step 5: Visualize (optional) ----
+    # ---- Step 7: Visualize LR / SR / HR side-by-side ----
     comparison_path = os.path.join(OUTPUT_DIR, "comparison.png")
     visualize_results(
         test_dir=TEST_LR_DIR,
         output_dir=OUTPUT_DIR,
+        hr_dir=TEST_HR_DIR,
         num_samples=4,
         save_path=comparison_path,
+        per_image_metrics=all_results,
     )
 
-    print("\n✓ All done!")
+    print("\n" + "=" * 60)
+    print("✓ ALL DONE!")
+    print("=" * 60)
+    print(f"\n  SR images:    {OUTPUT_DIR}")
+    print(f"  Metrics CSV:  {os.path.join(METRICS_DIR, 'per_image_metrics.csv')}")
+    print(f"  Summary:      {os.path.join(METRICS_DIR, 'metrics_summary.txt')}")
+    print(f"  JSON:         {os.path.join(METRICS_DIR, 'metrics_results.json')}")
+    print(f"  Submission:   {os.path.join(SUBMISSION_DIR, 'res.zip')}")
+    print(f"  Comparison:   {comparison_path}")
 
 
 if __name__ == "__main__":
